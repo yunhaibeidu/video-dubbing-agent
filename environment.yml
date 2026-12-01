@@ -10,3 +10,6 @@ dependencies:
   - edge-tts
   - python-dotenv
   - openai
+  - fastapi
+  - uvicorn
+  - python-multipart
