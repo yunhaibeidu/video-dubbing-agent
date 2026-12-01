@@ -44,7 +44,7 @@ def mix_audio(video_path, tts_json, out_path) -> Path:
         "-map", "0:v",
         "-map", "[out]",
         "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "192k",
+        "-c:a", "aac", "-b:a", "128k",
         str(out_path),
     ]
     out_path = Path(out_path)
