@@ -7,5 +7,6 @@ dependencies:
   - ffmpeg
   - faster-whisper
   - yt-dlp
+  - edge-tts
   - python-dotenv
   - openai
