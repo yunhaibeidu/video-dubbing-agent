@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 from openai import OpenAI
 
 from pipeline.translate.client import DEEPSEEK_MODEL, get_client
@@ -29,3 +32,11 @@ def translate_segments(segments: list[dict]) -> list[dict]:
         zh = translate_text(client, seg["text"].strip())
         result.append({"start": seg["start"], "end": seg["end"], "text": zh})
     return result
+
+
+def save_zh_json(segments: list[dict], meta: dict, path: Path) -> None:
+    """把译文连同 meta 写成 {"meta": ..., "segments": [...]} 结构的 JSON。
+    segments 结构同 translate_segments 的输出，meta 由调用方传入。"""
+    data = {"meta": meta, "segments": segments}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
