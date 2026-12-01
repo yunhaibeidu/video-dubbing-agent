@@ -31,23 +31,30 @@ def build_filter(segs):
     return ";".join(parts)
 
 
-def main():
-    segs = json.loads(TTS_JSON.read_text(encoding="utf-8"))
+def mix_audio(video_path, tts_json, out_path) -> Path:
+    """把 TTS 段落按时间位置合成到原视频，返回输出文件路径。"""
+    segs = json.loads(Path(tts_json).read_text(encoding="utf-8"))
     segs = compute_positions(segs)
 
-    cmd = ["ffmpeg", "-y", "-i", str(VIDEO)]     # 输入 0：原视频
+    cmd = ["ffmpeg", "-y", "-i", str(video_path)]   # 输入 0：原视频
     for s in segs:
-        cmd += ["-i", s["file"]]                  # 输入 1..N：每段 mp3
+        cmd += ["-i", s["file"]]                    # 输入 1..N：每段 mp3
     cmd += [
         "-filter_complex", build_filter(segs),
-        "-map", "0:v",                            # 视频流来自原视频
-        "-map", "[out]",                          # 音频流来自合成结果
-        "-c:v", "copy",                           # 视频不重新编码
-        "-c:a", "aac", "-b:a", "192k",            # 音频编码为 AAC
-        str(OUT),
+        "-map", "0:v",
+        "-map", "[out]",
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "192k",
+        str(out_path),
     ]
-    OUT.parent.mkdir(parents=True, exist_ok=True)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(cmd, check=True)
+    return out_path
+
+
+def main():
+    mix_audio(VIDEO, TTS_JSON, OUT)
     print(f"已输出：{OUT}")
 
 
