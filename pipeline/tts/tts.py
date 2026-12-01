@@ -1,15 +1,17 @@
 import asyncio
 import json
 import math
+import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import edge_tts
 
+from api.cache import get_cached_mp3, put_cached_mp3
+
 DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
-MAX_SPEED_UP = 25  # 最多加速 25%，超出部分允许溢出到后面的空白
+MAX_SPEED_UP = 25
 
 
 def probe_duration(path: Path) -> float:
@@ -26,24 +28,26 @@ def probe_duration(path: Path) -> float:
     return float(result.stdout.strip())
 
 
-async def _save(text: str, path: Path, voice: str, rate: str) -> None:
-    await edge_tts.Communicate(text, voice, rate=rate).save(str(path))
+async def synth_one(text: str, voice: str, rate: str, path: Path) -> Path:
+    # 1. 命中缓存：直接复制过去，跳过 edge-tts 调用
+    cached = get_cached_mp3(text, voice, rate)
+    if cached is not None:
+        shutil.copyfile(cached, path)
+        return path
+
+    # 2. 未命中：调用 edge-tts 生成
+    communicate = edge_tts.Communicate(text, voice, rate=rate)
+    await communicate.save(str(path))
+
+    # 3. 写入缓存（注意顺序：源文件在前，然后是 text, voice, rate）
+    put_cached_mp3(path, text, voice, rate)
+    return path
 
 
-def synth_one(text: str, path: Path, voice: str = DEFAULT_VOICE,
-              rate: str = "+0%", retries: int = 3) -> float:
-    """合成单段语音，网络失败时重试（间隔递增），返回实际时长。"""
-    for attempt in range(1, retries + 1):
-        try:
-            asyncio.run(_save(text, path, voice, rate))
-            return probe_duration(path)
-        except Exception as e:
-            if attempt == retries:
-                raise
-            wait = 2 * attempt
-            print(f"  第 {attempt} 次失败，{wait} 秒后重试: {e}")
-            time.sleep(wait)
-    raise RuntimeError("unreachable")
+async def _synth_and_probe(text: str, voice: str, rate: str, path: Path) -> float:
+    """合成一次并返回实际时长（秒，保留两位小数）。"""
+    await synth_one(text, voice, rate, path)
+    return round(probe_duration(path), 2)
 
 
 def pick_rate(actual: float, window: float) -> int:
@@ -54,11 +58,7 @@ def pick_rate(actual: float, window: float) -> int:
     return min(needed, MAX_SPEED_UP)
 
 
-def synth_segments(zh_json: Path, out_dir: Path, voice: str = DEFAULT_VOICE) -> list[dict]:
-    data = json.loads(zh_json.read_text(encoding="utf-8"))
-    segments = data["segments"]
-    out_dir.mkdir(parents=True, exist_ok=True)
-
+async def _synth_all(segments: list[dict], out_dir: Path, voice: str) -> list[dict]:
     report = []
     print(f"{'#':>3} {'窗口(s)':>8} {'首次(s)':>8} {'语速':>6} {'最终(s)':>8}  状态")
     for i, seg in enumerate(segments):
@@ -69,13 +69,13 @@ def synth_segments(zh_json: Path, out_dir: Path, voice: str = DEFAULT_VOICE) -> 
         path = out_dir / f"seg_{i:03d}.mp3"
 
         # 第一遍：正常语速
-        first = round(synth_one(text, path, voice, "+0%"), 2)
+        first = await _synth_and_probe(text, voice, "+0%", path)
         rate_pct = pick_rate(first, window)
         actual = first
 
         # 第二遍：超出则按需提速（只在超出时才重合成）
         if rate_pct > 0:
-            actual = round(synth_one(text, path, voice, f"+{rate_pct}%"), 2)
+            actual = await _synth_and_probe(text, voice, f"+{rate_pct}%", path)
 
         over = actual > window
         report.append({
@@ -92,6 +92,15 @@ def synth_segments(zh_json: Path, out_dir: Path, voice: str = DEFAULT_VOICE) -> 
         })
         status = "溢出" if over else "正常"
         print(f"{i:>3} {window:>8.2f} {first:>8.2f} {'+' + str(rate_pct) + '%':>6} {actual:>8.2f}  {status}")
+    return report
+
+
+def synth_segments(zh_json: Path, out_dir: Path, voice: str = DEFAULT_VOICE) -> list[dict]:
+    data = json.loads(zh_json.read_text(encoding="utf-8"))
+    segments = data["segments"]
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    report = asyncio.run(_synth_all(segments, out_dir, voice))
 
     over_count = sum(r["over"] for r in report)
     print(f"\n共 {len(report)} 段，加速后仍超出窗口 {over_count} 段")
@@ -103,6 +112,9 @@ def synth_segments(zh_json: Path, out_dir: Path, voice: str = DEFAULT_VOICE) -> 
 
 
 if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        print("用法：python -m pipeline.tts.tts <zh.json> <输出目录>")
+        sys.exit(1)
     src = Path(sys.argv[1])
     dst = Path(sys.argv[2])
     synth_segments(src, dst)
