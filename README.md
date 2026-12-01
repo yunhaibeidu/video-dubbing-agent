@@ -1,91 +1,86 @@
 # video-dubbing-agent
-端到端 AI 视频译制流水线原型：ASR → 翻译 → TTS → 合成，基于 LLM Agent 编排
-# video-dubbing-agent-description
 
-一个端到端的 AI 视频译制流水线原型：输入一段源语言视频，输出配好目标语言配音、对齐时间轴、并合成回画面的视频。
+英文视频自动中文配音的 Agent 原型。流程为：抽取音频 → 语音识别（ASR）→ 翻译 → 语音合成（TTS）→ 按时间轴混音回写视频。通过 FastAPI 提供异步任务接口。
 
-目标是把 ASR、翻译、TTS、音视频处理这些独立能力组织成一条**可自动执行、可检查、可迭代修复**的译制链路，并在单卡消费级硬件上跑通完整流程。
+这是一个**本地单机 demo**，不是可批量生产的系统。
 
-> 状态：开发中。当前完成度见下方「进度」。
+## 功能
 
-## 流水线设计
+- 上传视频，返回任务 id，后台异步处理
+- 查询任务状态和当前阶段
+- 输出 SRT 字幕、ASR 中间结果 JSON、配音音频和合成后的视频
+- TTS 本地缓存：按音色、语速和文本哈希命中，重复文本无需再次请求 edge-tts
 
-```
-输入视频
-   │
-   ├─ 1. 预处理      FFmpeg 分离音轨 / 抽帧；人声与背景音分离（Demucs）
-   ├─ 2. 语音识别    Whisper 转写 + 时间戳；说话人分离（pyannote）
-   ├─ 3. 翻译改编    LLM 结合上下文翻译，并按原句时长约束控制译文长度
-   ├─ 4. 语音合成    TTS 生成目标语言配音，可选声音克隆
-   ├─ 5. 时间适配    对比原句/译句时长，调整语速或微调时间轴
-   ├─ 6. 合成混音    配音 + 背景音 + 画面重新封装；可选字幕烧录
-   └─ 7. 质量检查    自动检测时长超限、音画错位、漏译；定位问题并回到对应步骤重跑
-   │
-输出视频
-```
+## 处理流程
 
-每一步都是独立模块，通过统一的中间数据格式（JSON 时间轴 + 音频片段）衔接，方便单独替换模型或插入检查逻辑。
-
-## 目录结构
-
-```
-video-dubbing-agent/
-├── pipeline/          # 主流水线
-│   ├── preprocess/    # FFmpeg 分离、人声分离
-│   ├── asr/           # 语音识别、说话人分离
-│   ├── translate/     # 上下文翻译、时长约束
-│   ├── tts/           # 语音合成、声音克隆
-│   ├── compose/       # 时间适配、混音、封装
-│   └── qa/            # 自动质量检查与问题归因
-├── experiments/       # 相关视觉/音频子实验（OCR、字幕检测、口型同步等）
-├── samples/           # 1–3 分钟测试短片与对应产物
-├── scripts/           # 一键运行脚本
-└── requirements.txt
-```
-
-## 技术选型（初版）
-
-| 环节 | 方案 | 说明 |
+| 阶段 | 模块 | 说明 |
 |---|---|---|
-| 音视频处理 | FFmpeg | 流式处理，避免整段视频读入内存 |
-| 人声分离 | Demucs | 保留背景音乐与环境音 |
-| 语音识别 | faster-whisper (large-v3, int8) | 带词级时间戳 |
-| 说话人分离 | pyannote.audio | 多人物场景区分音色 |
-| 翻译 | LLM API / 本地 Qwen2.5-7B (4-bit) | 带前后文与时长约束的 prompt |
-| 语音合成 | CosyVoice2 / GPT-SoVITS | 支持零样本声音克隆 |
-| 质量检查 | 规则 + LLM 审查 | 时长、对齐、漏译、术语一致性 |
+| 抽取音频 | ffmpeg | 输出 WAV 供 ASR 使用 |
+| 语音识别 | faster-whisper（small，cuda，int8_float16） | 输出带时间戳的分段结果，模块位于 `pipeline/asr` |
+| 翻译 | DeepSeek API | 逐段翻译，模块位于 `pipeline/translate` |
+| 语音合成 | edge-tts（`pipeline/tts/tts.py`） | 逐段生成 mp3，并写入 `tts.json`；结果按音色、语速和文本哈希缓存在本地 `cache/` 下 |
+| 混音 | `pipeline/tts/mix.py`（ffmpeg adelay + amix） | 按时间戳放置各段音频，AAC 码率 128k |
 
-选型会随实验结果调整，每次替换会在 `experiments/` 留下对比记录。
+### TTS 缓存实测
 
-## 硬件与资源策略
+在 RTX 3070 Ti、Windows cmd 环境下，对 20 段测试字幕（`test.zh.json`）运行 TTS：
 
-开发环境：RTX 3070 Ti (8GB) + 16GB 内存。
+| 运行 | 缓存状态 | 耗时 |
+|---|---|---|
+| 首次运行 | 冷缓存（运行前清空） | 63.59 s |
+| 再次运行 | 热缓存 | 1.96 s |
 
-单卡 8GB 无法同时加载全部模型，因此流水线采用**串行加载、阶段结束即释放**的策略：每个阶段只驻留当前所需模型，中间结果落盘，下一阶段再加载。这也让任意阶段可以单独重跑，而不用从头开始。
+## 环境要求
 
-内存方面所有视频操作走 FFmpeg 流式处理，测试素材控制在 1080p、3 分钟以内。
+- Windows 10/11，NVIDIA 显卡（开发环境为 RTX 3070 Ti，8 GB 显存）
+- Anaconda 或 Miniconda
+- ffmpeg 可在命令行直接调用
+- DeepSeek API Key
+- 语音合成使用 edge-tts，需要能访问其在线服务
 
-## 进度
+## 安装
 
-- [ ] 预处理：音轨分离、人声/背景分离
-- [ ] ASR：转写 + 时间戳 + 说话人标注
-- [ ] 翻译：带上下文与时长约束的译文生成
-- [ ] TTS：目标语言配音生成
-- [ ] 合成：时间适配 + 混音 + 封装
-- [ ] 质量检查：自动检测与回退重跑
-- [ ] 端到端跑通第一个测试样例
-- [ ] 包装为 HTTP 服务（异步任务 + 进度查询）
-
-## 快速开始
-
-```bash
+```cmd
 git clone https://github.com/yunhaibeidu/video-dubbing-agent.git
 cd video-dubbing-agent
-pip install -r requirements.txt
-# 需要本机安装 FFmpeg
-
+conda env create -f environment.yml
+conda activate dubbing
 ```
 
-## 相关项目
+在项目根目录新建 `.env` 文件（不要提交到仓库）：
 
-- [rag-playground](https://github.com/yunhaibeidu/rag-playground)：RAG 检索与生成实验，本项目翻译环节的上下文策略部分复用其中的经验。
+```
+DEEPSEEK_API_KEY=你的密钥
+```
+
+程序从 `.env` 读取 `DEEPSEEK_API_KEY`。模型名不在 `.env` 中配置，而是在 `pipeline/translate/client.py` 中以常量 `DEEPSEEK_MODEL` 设定，默认值为 `deepseek-chat`。如需更换模型，修改该常量即可。
+
+`.env` 含有密钥，已在 `.gitignore` 中排除，切勿提交。
+
+## 运行
+
+在项目根目录启动服务：
+
+```cmd
+uvicorn api.main:app
+```
+
+提交视频（测试视频需自行准备，放在 `samples/` 下，该目录不纳入版本控制）：
+
+```cmd
+curl.exe -F "file=@samples\test.mp4" http://127.0.0.1:8000/dub
+```
+
+返回示例：
+
+```json
+{"task_id":"<任务id>","status":"running"}
+```
+
+查询任务：
+
+```cmd
+curl.exe http://127.0.0.1:8000/tasks/<任务id>
+```
+
+测试视频版权归原作者所有，不随仓库分发。
